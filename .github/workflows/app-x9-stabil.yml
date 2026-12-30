@@ -1,0 +1,70 @@
+name: app-x9-stabil
+on:
+  push:
+    branches: [x9-stabil]
+    paths: ['android/**', '.github/workflows/app-x9-stabil.yml']
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: oshare-debug-keystore-v1
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Rust 缓存
+        uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 装 SDK 组件（platform 37 / build-tools 37 / NDK r27.3，全部钉版本）
+        run: |
+          # android-37 平台在 sdkmanager 的仓库里以 minor 级目录（platform-37.2_r02.zip）
+          # 发布，按名字装会 "Failed to find package"。直接下官方 zip 解到 platforms/ 并
+          # 改名 android-37——与本机 tools/android-sdk 的手工步骤一致（评审 P1-25）。
+          # 新镜像可能已带 android-37.2（名字带 minor，AGP 认的 android-37 找不到）
+          if [ ! -d "$ANDROID_HOME/platforms/android-37" ]; then
+            if [ -d "$ANDROID_HOME/platforms/android-37.2" ]; then
+              mv "$ANDROID_HOME/platforms/android-37.2" "$ANDROID_HOME/platforms/android-37"
+            else
+              curl -fsSLO https://dl.google.com/android/repository/platform-37.2_r02.zip
+              unzip -q platform-37.2_r02.zip -d "$ANDROID_HOME/platforms/"
+              d=$(find "$ANDROID_HOME/platforms" -maxdepth 1 -type d -name 'android-37*' | head -1)
+              mv "$d" "$ANDROID_HOME/platforms/android-37"
+            fi
+            # package.xml 里的 <localPackage path="platforms;android-37.2"> 与目录名必须
+            # 一致，AGP 的 SDK handler 按它对账——本机的手工步骤（P1-25）也是这么改的。
+            sed -i 's#platforms;android-37\.[0-9]*#platforms;android-37#' \
+                "$ANDROID_HOME/platforms/android-37/package.xml"
+          fi
+          # 无论 runner 预装还是刚下载，统一把 android-37 的 source.properties 归一化为正式版 API 37
+          # （去掉 minor 版本号与 preview CodeName），与本机 SDK 一致，避免 AGP 8.9 checkAarMetadata 误判。
+          if [ -f "$ANDROID_HOME/platforms/android-37/source.properties" ]; then
+            sed -i -E \
+              -e 's#^AndroidVersion\.ApiLevel=37\.[0-9]*#AndroidVersion.ApiLevel=37#' \
+              -e 's#^AndroidVersion\.CodeName=.*#AndroidVersion.CodeName=#' \
+              -e 's#^Platform\.CodeName=.*#Platform.CodeName=#' \
+              -e 's#^AndroidVersion\.PreviewSdkInt=.*#AndroidVersion.PreviewSdkInt=0#' \
+              "$ANDROID_HOME/platforms/android-37/source.properties"
+          fi
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKMANAGER" ] || SDKMANAGER=$(find "$ANDROID_HOME" -name sdkmanager -type f | head -1)
+          yes | "$SDKMANAGER" --licenses > /dev/null
+          "$SDKMANAGER" --install "build-tools;37.0.0" "ndk;27.3.13750724" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> "$GITHUB_ENV"
+
+      - run: bash android/build.sh assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OPAirDrop-X9-stabil
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
