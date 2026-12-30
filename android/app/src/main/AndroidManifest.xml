@@ -147,6 +147,11 @@
         <!-- 控制中心的【AirDrop】磁贴。
              BIND_QUICK_SETTINGS_TILE 是系统绑定它的门槛：只有 SystemUI 拿得到，别的应用绑不上。
              导出是必须的——系统要从自己那个进程里找到它。 -->
+        <!-- Device list for OnePlus/OPPO Share; the sender's package is checked in code. -->
+        <receiver
+            android:name=".ShareBridgeReceiver"
+            android:exported="true" />
+
         <service
             android:name=".AirdropTile"
             android:exported="true"

@@ -22,6 +22,21 @@ public final class SendSession {
 
     private static volatile boolean open;
     private static volatile boolean busy;
+    /** OnePlus/OPPO Share is showing our devices: separate from {@code open} so neither clears the other. */
+    private static volatile boolean hosted;
+
+    public static void hosted(boolean on) {
+        hosted = on;
+        if (on) {
+            AwdlPower.onSendOpened();
+        } else if (!open) {
+            AwdlPower.onSendClosed();
+        }
+    }
+
+    public static boolean pageOpen() {
+        return open;
+    }
 
     private SendSession() {}
 
@@ -50,7 +65,7 @@ public final class SendSession {
     }
 
     public static boolean active() {
-        return open || busy;
+        return open || busy || hosted;
     }
 
     public static boolean busy() {
