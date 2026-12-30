@@ -232,6 +232,9 @@ public final class SendActivity extends Activity implements Peers.Watcher, SendP
     private static volatile String senderId;
 
     private Peers peers;
+    /** Device picked in OnePlus/OPPO Share; sent to as soon as discovery finds it. */
+    private String targetKey;
+    private String targetLabel;
 
     /**
      * 蓝牙广播的开启请求码。
@@ -549,6 +552,7 @@ public final class SendActivity extends Activity implements Peers.Watcher, SendP
         if (panel != null) {
             return;
         }
+        readTarget(source);
         panel = new SendPanel(this, this);
         panel.build();
         panel.show();
@@ -596,6 +600,7 @@ public final class SendActivity extends Activity implements Peers.Watcher, SendP
             return;
         }
         setIntent(intent);
+        readTarget(intent);
         startIntake(intent);
     }
 
@@ -725,6 +730,7 @@ public final class SendActivity extends Activity implements Peers.Watcher, SendP
         // 顺序是有意义的：先敲门，再问路。BLE 广播是 iPhone 把 AirDrop 服务拉起来的那声
         // 敲门，mDNS 查询是问路。反过来的话，第一轮查询问的是一台还没开门的设备。
         wake();
+        ShareBridgeReceiver.stopHost();
         peers = new Peers(this, this);
         peers.start();
     }
@@ -1637,6 +1643,41 @@ public final class SendActivity extends Activity implements Peers.Watcher, SendP
         long now = System.currentTimeMillis();
         settle(now);
         probeNames(now);
+        sendToTarget();
+    }
+
+    private void readTarget(Intent source) {
+        targetKey = source == null ? null : source.getStringExtra(ShareBridgeReceiver.EXTRA_TARGET_KEY);
+        targetLabel = source == null ? null : source.getStringExtra(ShareBridgeReceiver.EXTRA_TARGET_LABEL);
+    }
+
+    private void sendToTarget() {
+        if (targetKey == null || phase != SendPhase.IDLE) {
+            return;
+        }
+        // The instance name rotates about once a minute, so fall back to the shown name.
+        Peers.Peer match = null;
+        Peers.Peer byLabel = null;
+        int labelled = 0;
+        for (Peers.Peer peer : reachable) {
+            if (!peer.connectable()) {
+                continue;
+            }
+            if (targetKey.equals(peer.name)) {
+                match = peer;
+            } else if (label(peer).equals(targetLabel)) {
+                byLabel = peer;
+                labelled++;
+            }
+        }
+        if (match == null && labelled == 1) {
+            match = byLabel;
+        }
+        if (match != null) {
+            Log.i(TAG, "share-bridge| sending to the device picked in Share");
+            targetKey = null;
+            send(match);
+        }
     }
 
     /**
