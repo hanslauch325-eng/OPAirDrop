@@ -1,0 +1,24 @@
+name: oshare-button
+on:
+  push:
+    branches: [oshare-airdrop]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      # Keeps one signing key, so a newer build installs over the older one.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: oshare-debug-keystore-v1
+      - run: ./android/gradlew -p oshare-button assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AirDrop-OnePlusShare
+          path: oshare-button/app/build/outputs/apk/debug/app-debug.apk
