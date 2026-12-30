@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application
-        android:label="AirDrop in OnePlus Share"
+        android:label="AirDrop in Share"
         android:description="@string/description" />
 </manifest>

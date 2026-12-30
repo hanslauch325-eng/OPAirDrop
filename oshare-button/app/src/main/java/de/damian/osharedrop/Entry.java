@@ -29,7 +29,9 @@ import io.github.libxposed.api.XposedModuleInterface;
 /** Adds an "AirDrop" button to OnePlus Share that hands the shared files to OPAirDrop. */
 public final class Entry extends XposedModule {
     private static final String TAG = "OShareDrop";
-    private static final String OSHARE = "com.oneplus.oshare";
+    // OnePlus devices and OPPO devices ship the same app under different package names.
+    private static final String ONEPLUS = "com.oneplus.oshare";
+    private static final String OPPO = "com.coloros.oshare";
     private static final String TARGET = "com.oshare.airdrop";
     private static final String BUTTON_TAG = "de.damian.osharedrop.button";
 
@@ -37,7 +39,8 @@ public final class Entry extends XposedModule {
 
     @Override
     public void onPackageReady(XposedModuleInterface.PackageReadyParam param) {
-        if (installed || !OSHARE.equals(param.getPackageName())) return;
+        String packageName = param.getPackageName();
+        if (installed || !(ONEPLUS.equals(packageName) || OPPO.equals(packageName))) return;
         try {
             hook(Dialog.class.getDeclaredMethod("show")).intercept(chain -> {
                 Object result = chain.proceed();
