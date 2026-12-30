@@ -201,7 +201,7 @@ public final class AwdlPower {
                 app.registerReceiver(receiver, filter);
             }
             installed = true;
-            if (ALWAYS_ON) {
+            if (WATCHDOG) {
                 startWatchdog(app);
             }
             boolean radioLive = isRadioLive(app);
@@ -227,25 +227,50 @@ public final class AwdlPower {
         }
     }
 
-    private static final boolean ALWAYS_ON = true;
+    private static final boolean WATCHDOG = true;
     private static final long WATCHDOG_MS = 15_000L;
+    /** Ticks with the link down before the driver is reinstalled (4 x 15 s). */
+    private static final int REINSTALL_AFTER_TICKS = 4;
+    private static final long REINSTALL_COOLDOWN_MS = 5 * 60_000L;
+    private static int downTicks;
+    private static long lastReinstallAt = -REINSTALL_COOLDOWN_MS;
 
-    /** Re-evaluates regularly, so a link that disappeared on its own gets rebuilt. */
+    /** While AirDrop is wanted but the link is down: wake it, and if that fails reinstall the driver. */
     private static void startWatchdog(Context app) {
         MAIN.postDelayed(new Runnable() {
             @Override
             public void run() {
                 try {
-                    if (!isRadioLive(app)) {
-                        boolean ready = driverReadyThisBoot(app);
-                        Log.i(TAG, "watchdog| link down, driverReady=" + ready + " state=" + state);
-                        evaluate(app);
-                    }
+                    watchdogTick(app);
+                } catch (Throwable t) {
+                    Log.w(TAG, "watchdog| " + t);
                 } finally {
                     MAIN.postDelayed(this, WATCHDOG_MS);
                 }
             }
         }, WATCHDOG_MS);
+    }
+
+    private static void watchdogTick(Context app) {
+        if (!needAwake(app) || isRadioLive(app) || DriverSetup.busy() || BootDriver.uninstalled(app)) {
+            downTicks = 0;
+            return;
+        }
+        downTicks++;
+        Log.i(TAG, "watchdog| link down, tick=" + downTicks
+                + " driverReady=" + driverReadyThisBoot(app) + " state=" + state);
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (downTicks >= REINSTALL_AFTER_TICKS && now - lastReinstallAt >= REINSTALL_COOLDOWN_MS) {
+            downTicks = 0;
+            lastReinstallAt = now;
+            Log.w(TAG, "watchdog| reinstalling driver");
+            WORKER.execute(() -> {
+                DriverSetup.Result result = DriverSetup.boot(app, "");
+                Log.i(TAG, "watchdog| reinstall finished rc=" + result.code() + tailOutput(result));
+            });
+            return;
+        }
+        evaluate(app);
     }
 
     /** 底层 AWDL 射频是否真正清醒：热挂起保活 awdltun0 时虽有隧道，但 daemon 已发布 sleeping。 */
@@ -502,7 +527,7 @@ public final class AwdlPower {
         if (!driverReadyThisBoot(app)) {
             return false;
         }
-        if (ALWAYS_ON) {
+        if (WATCHDOG) {
             return radioLive || wakeFailures == 0
                     || android.os.SystemClock.elapsedRealtime() >= wakeRetryAt;
         }
@@ -517,7 +542,7 @@ public final class AwdlPower {
         synchronized (STATE_LOCK) {
             failures = ++wakeFailures;
             backoff = Policy.wakeBackoffMs(failures);
-            if (ALWAYS_ON && backoff < 0L) {
+            if (WATCHDOG && backoff < 0L) {
                 backoff = 120_000L; // never give up for good
             }
             wakeRetryAt = backoff < 0L ? Long.MAX_VALUE
@@ -762,10 +787,14 @@ public final class AwdlPower {
     }
 
     private static boolean needAwake(Context app, boolean bleScanActive) {
-        // Always-on build: the link stays up (screen off, receive off, no BLE knock);
-        // only the hotspot conflict may still take it down.
-        if (ALWAYS_ON) {
-            return SendSession.busy() || Listener.busy() || !HotspotState.active(app);
+        // Watchdog build: awake exactly while the user wants AirDrop (receive on or send page
+        // open, screen on) or a transfer runs; no BLE knock required.
+        if (WATCHDOG) {
+            if (SendSession.busy() || Listener.busy()) {
+                return true;
+            }
+            return screenOn && !HotspotState.active(app)
+                    && (SendSession.active() || ReceiveService.listening(app));
         }
         return Policy.shouldKeepAwake(
                 SendSession.busy() || Listener.busy(),
