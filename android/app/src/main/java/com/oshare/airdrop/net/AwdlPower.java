@@ -201,6 +201,9 @@ public final class AwdlPower {
                 app.registerReceiver(receiver, filter);
             }
             installed = true;
+            if (WATCHDOG) {
+                startWatchdog(app);
+            }
             boolean radioLive = isRadioLive(app);
             boolean driverReady = driverReadyThisBoot(app);
             State initial = Policy.initialState(radioLive, driverReady);
@@ -222,6 +225,37 @@ public final class AwdlPower {
                 MAIN.post(() -> evaluate(app));
             }
         }
+    }
+
+    private static final boolean WATCHDOG = true;
+    private static final long WATCHDOG_MS = 15_000L;
+    private static int downTicks;
+
+    /** While AirDrop is wanted but the link is down: wake it. Never reloads the driver by itself. */
+    private static void startWatchdog(Context app) {
+        MAIN.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    watchdogTick(app);
+                } catch (Throwable t) {
+                    Log.w(TAG, "watchdog| " + t);
+                } finally {
+                    MAIN.postDelayed(this, WATCHDOG_MS);
+                }
+            }
+        }, WATCHDOG_MS);
+    }
+
+    private static void watchdogTick(Context app) {
+        if (!needAwake(app) || isRadioLive(app) || DriverSetup.busy() || BootDriver.uninstalled(app)) {
+            downTicks = 0;
+            return;
+        }
+        downTicks++;
+        Log.i(TAG, "watchdog| link down, tick=" + downTicks
+                + " driverReady=" + driverReadyThisBoot(app) + " state=" + state);
+        evaluate(app);
     }
 
     /** 底层 AWDL 射频是否真正清醒：热挂起保活 awdltun0 时虽有隧道，但 daemon 已发布 sleeping。 */
@@ -478,6 +512,10 @@ public final class AwdlPower {
         if (!driverReadyThisBoot(app)) {
             return false;
         }
+        if (WATCHDOG) {
+            return radioLive || wakeFailures == 0
+                    || android.os.SystemClock.elapsedRealtime() >= wakeRetryAt;
+        }
         return radioLive || Policy.wakeAllowed(
                 wakeFailures, android.os.SystemClock.elapsedRealtime(), wakeRetryAt);
     }
@@ -489,6 +527,9 @@ public final class AwdlPower {
         synchronized (STATE_LOCK) {
             failures = ++wakeFailures;
             backoff = Policy.wakeBackoffMs(failures);
+            if (WATCHDOG && backoff < 0L) {
+                backoff = 120_000L; // never give up for good
+            }
             wakeRetryAt = backoff < 0L ? Long.MAX_VALUE
                     : android.os.SystemClock.elapsedRealtime() + backoff;
         }
@@ -731,6 +772,15 @@ public final class AwdlPower {
     }
 
     private static boolean needAwake(Context app, boolean bleScanActive) {
+        // Watchdog build: awake exactly while the user wants AirDrop (receive on or send page
+        // open, screen on) or a transfer runs; no BLE knock required.
+        if (WATCHDOG) {
+            if (SendSession.busy() || Listener.busy()) {
+                return true;
+            }
+            return screenOn && !HotspotState.active(app)
+                    && (SendSession.active() || ReceiveService.listening(app));
+        }
         return Policy.shouldKeepAwake(
                 SendSession.busy() || Listener.busy(),
                 HotspotState.active(app),
