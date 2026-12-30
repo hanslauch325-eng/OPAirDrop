@@ -60,7 +60,7 @@ public final class ReceiveService extends Service {
     private static final String UNTIL = "receive.until";
 
     /** 控制中心与首页「接收文件」默认开启时长（10 分钟，仿 iOS 隔空投送；到期时若有传输则顺延至结束）。 */
-    public static final long DEFAULT_WINDOW_MINUTES = 10L;
+    public static final long DEFAULT_WINDOW_MINUTES = 0L; // always-on build: no auto-off
 
     /** 限时接收的收摊计时器。 */
     private static final android.os.Handler CLOSER =
