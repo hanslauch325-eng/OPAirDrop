@@ -605,9 +605,16 @@ public final class SendHost {
         }
     }
 
+    /** Set while OnePlus/OPPO Share shows its own live alert for this transfer. */
+    private static volatile boolean quiet;
+
+    public static void quiet(boolean on) {
+        quiet = on;
+    }
+
     private static Context context() {
         synchronized (LOCK) {
-            return app;
+            return quiet ? null : app;
         }
     }
 
