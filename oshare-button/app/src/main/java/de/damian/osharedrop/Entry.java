@@ -32,6 +32,7 @@ import android.widget.ImageView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -41,6 +42,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.WeakHashMap;
 
 import io.github.libxposed.api.XposedModule;
@@ -64,6 +66,8 @@ public final class Entry extends XposedModule {
     private static final int FAILED = 3;
 
     private boolean installed;
+    /** Share's own live alert for sending, if this Share version is known. */
+    private LiveAlert alert;
     private Session session;
 
     // Parts of Share's device list, found by signature because the names are obfuscated.
@@ -95,6 +99,18 @@ public final class Entry extends XposedModule {
                     });
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "switch hook failed", t);
+        }
+        try {
+            alert = new LiveAlert(param.getClassLoader(), OPPO.equals(packageName));
+            hook(alert.cancelFromCard).intercept(chain -> {
+                String id = (String) chain.getArg(0);
+                if (id == null || !id.startsWith(LiveAlert.PREFIX)) return chain.proceed();
+                alert.cancel();
+                return null;
+            });
+        } catch (Throwable t) {
+            alert = null;
+            log(Log.ERROR, TAG, "no live alert for this Share version", t);
         }
         try {
             hookList(param.getClassLoader());
@@ -458,11 +474,17 @@ public final class Entry extends XposedModule {
 
         private void tap(String key) {
             if (txState == RUNNING) {
-                if (key.equals(txKey)) command("cancel");
+                if (key.equals(txKey)) {
+                    if (alert != null) alert.cancel();
+                    else command("cancel");
+                }
                 else Toast.makeText(host, "AirDrop sendet noch", Toast.LENGTH_SHORT).show();
                 return;
             }
-            if (!forward(host, key, labels.get(key))) return;
+            if (!forward(host, key, labels.get(key), alert != null)) return;
+            if (alert != null) {
+                alert.begin(host.getApplicationContext(), entries.get(key), labels.get(key), count(host.getIntent()));
+            }
             txKey = key;
             txLine = null;
             txPermille = 0;
@@ -477,6 +499,126 @@ public final class Entry extends XposedModule {
             } catch (Exception t) {
                 log(Log.ERROR, TAG, "row not drawn", t);
             }
+        }
+    }
+
+    private static int count(Intent source) {
+        return Math.max(1, collect(source).size());
+    }
+
+    /**
+     * Drives the live alert Share uses for its own transfers. It outlives the share sheet,
+     * so it asks OPAirDrop for the state itself.
+     */
+    private final class LiveAlert {
+        static final String PREFIX = "airdrop-";
+        final Method cancelFromCard;
+        private final Method instance;
+        private final Method register;
+        private final Method start;
+        private final Method percent;
+        private final Method complete;
+        private final Method fail;
+        private final Method canceled;
+        private final Constructor<?> data;
+        private final Handler main = new Handler(Looper.getMainLooper());
+        private Context app;
+        private String id;
+        private int shown;
+        private long heard;
+        private boolean cancelled;
+
+        private final Messenger inbox = new Messenger(new Handler(Looper.getMainLooper(), message -> {
+            try {
+                update(message.getData());
+            } catch (Throwable t) {
+                log(Log.ERROR, TAG, "live alert not updated", t);
+            }
+            return true;
+        }));
+
+        private final Runnable poll = new Runnable() {
+            @Override
+            public void run() {
+                if (id == null) return;
+                if (SystemClock.elapsedRealtime() - heard > 30_000L) {
+                    finish(fail);
+                    return;
+                }
+                Intent intent = bridge("status");
+                Bundle extras = new Bundle();
+                extras.putBinder("client", inbox.getBinder());
+                intent.putExtras(extras);
+                send(app, intent);
+                main.postDelayed(this, 800);
+            }
+        };
+
+        LiveAlert(ClassLoader loader, boolean oppo) throws Exception {
+            String name = "com.oplus.oshare.seeding.SendingSeedlingCard";
+            Class<?> card = Class.forName(name, false, loader);
+            Class<?> info = Class.forName(name + "$c", false, loader);
+            // Method names differ between the OPPO and the OnePlus build.
+            instance = card.getMethod("U");
+            register = card.getMethod(oppo ? "h0" : "g0", String.class, info);
+            start = card.getMethod(oppo ? "o0" : "n0", Context.class, boolean.class, String.class);
+            percent = card.getMethod(oppo ? "W0" : "V0", Context.class, String.class, int.class);
+            complete = card.getMethod(oppo ? "B0" : "A0", Context.class, String.class);
+            fail = card.getMethod(oppo ? "P0" : "O0", Context.class, String.class);
+            canceled = card.getMethod(oppo ? "w0" : "v0", String.class, Context.class);
+            cancelFromCard = card.getMethod("J", String.class);
+            data = info.getConstructors()[0];
+            if (data.getParameterTypes().length != 7) throw new NoSuchMethodException("card data");
+        }
+
+        void begin(Context context, Object device, String label, int files) {
+            app = context;
+            id = PREFIX + UUID.randomUUID();
+            shown = 0;
+            cancelled = false;
+            heard = SystemClock.elapsedRealtime();
+            try {
+                Object card = instance.invoke(null);
+                register.invoke(card, id, data.newInstance("", label, "", "", "", files, device));
+                start.invoke(card, app, false, id);
+            } catch (Throwable t) {
+                log(Log.ERROR, TAG, "live alert not shown", t);
+            }
+            main.removeCallbacks(poll);
+            main.postDelayed(poll, 800);
+        }
+
+        void cancel() {
+            cancelled = true;
+            send(app, bridge("cancel"));
+        }
+
+        private void update(Bundle state) throws Exception {
+            if (id == null) return;
+            int now = state.getInt("txState", 0);
+            if (now == 0) return;
+            heard = SystemClock.elapsedRealtime();
+            if (now == RUNNING) {
+                int done = state.getInt("txPermille", -1) / 10;
+                if (done > shown) {
+                    shown = done;
+                    percent.invoke(instance.invoke(null), app, id, done);
+                }
+            } else {
+                finish(now == SENT ? complete : cancelled ? canceled : fail);
+            }
+        }
+
+        private void finish(Method result) {
+            try {
+                Object card = instance.invoke(null);
+                if (result == canceled) result.invoke(card, id, app);
+                else result.invoke(card, app, id);
+            } catch (Throwable t) {
+                log(Log.ERROR, TAG, "live alert not finished", t);
+            }
+            id = null;
+            main.removeCallbacks(poll);
         }
     }
 
@@ -537,7 +679,7 @@ public final class Entry extends XposedModule {
         }
     }
 
-    private boolean forward(Activity activity, String targetKey, String targetLabel) {
+    private boolean forward(Activity activity, String targetKey, String targetLabel, boolean ownAlert) {
         try {
             Intent source = activity.getIntent();
             ArrayList<Uri> uris = collect(source);
@@ -555,6 +697,8 @@ public final class Entry extends XposedModule {
             send.putExtra("oshare.target.label", targetLabel);
             // OPAirDrop stays invisible; this screen shows the progress.
             send.putExtra("oshare.headless", true);
+            // Share shows the live alert, so OPAirDrop keeps its own one back.
+            send.putExtra("oshare.ownalert", ownAlert);
             send.setType(source.getType() != null ? source.getType() : uris.isEmpty() ? "text/plain" : "*/*");
             if (text != null) send.putExtra(Intent.EXTRA_TEXT, text);
             if (!uris.isEmpty()) {

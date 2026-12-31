@@ -1689,6 +1689,7 @@ public final class SendActivity extends Activity implements Peers.Watcher, SendP
     private void readTarget(Intent source) {
         targetKey = source == null ? null : source.getStringExtra(ShareBridgeReceiver.EXTRA_TARGET_KEY);
         targetLabel = source == null ? null : source.getStringExtra(ShareBridgeReceiver.EXTRA_TARGET_LABEL);
+        SendHost.quiet(source != null && source.getBooleanExtra("oshare.ownalert", false));
         if (targetKey != null) {
             fromShare = true;
             ShareBridgeReceiver.sendStarted(this, targetKey);

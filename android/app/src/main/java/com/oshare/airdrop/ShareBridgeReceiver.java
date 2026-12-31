@@ -79,6 +79,10 @@ public final class ShareBridgeReceiver extends BroadcastReceiver {
         if (binder == null) {
             return;
         }
+        if ("status".equals(cmd)) {
+            reply(new Messenger(binder), new Bundle());
+            return;
+        }
         if (txState != 0 && txState != RUNNING
                 && SystemClock.elapsedRealtime() - txEnded > RESULT_MS) {
             txState = 0;
