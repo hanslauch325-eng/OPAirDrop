@@ -39,6 +39,18 @@ public final class ShareBridgeReceiver extends BroadcastReceiver {
     private static final long LEASE_MS = 12_000L;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static Host host;
+    /** The send page that Share started; it reports what happens to the transfer. */
+    private static SendActivity page;
+    private static Bundle lastList = new Bundle();
+    private static String txKey;
+    private static String txLine;
+    private static int txPermille = -1;
+    private static int txState;
+    private static long txEnded;
+    private static final int RUNNING = 1;
+    private static final int SENT = 2;
+    private static final int FAILED = 3;
+    private static final long RESULT_MS = 8_000L;
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -47,13 +59,34 @@ public final class ShareBridgeReceiver extends BroadcastReceiver {
             Log.w(TAG, "share-bridge| rejected sender " + sender);
             return;
         }
-        if ("stop".equals(intent.getStringExtra("cmd"))) {
+        String cmd = intent.getStringExtra("cmd");
+        if ("stop".equals(cmd)) {
             stopHost();
+            return;
+        }
+        if ("receive".equals(cmd)) {
+            receive(context.getApplicationContext(), intent.getBooleanExtra("on", false));
+            return;
+        }
+        if ("cancel".equals(cmd)) {
+            if (page != null) {
+                page.cancelFromShare();
+            }
             return;
         }
         Bundle extras = intent.getExtras();
         IBinder binder = extras == null ? null : extras.getBinder("client");
         if (binder == null) {
+            return;
+        }
+        if (txState != 0 && txState != RUNNING
+                && SystemClock.elapsedRealtime() - txEnded > RESULT_MS) {
+            txState = 0;
+            txKey = null;
+        }
+        if (txState != 0) {
+            // A second discovery would disturb the transfer, so answer with the last list.
+            reply(new Messenger(binder), new Bundle(lastList));
             return;
         }
         if (host == null) {
@@ -63,6 +96,78 @@ public final class ShareBridgeReceiver extends BroadcastReceiver {
         host.ping(new Messenger(binder));
         PendingResult pending = goAsync();
         MAIN.postDelayed(pending::finish, HOLD_MS);
+    }
+
+    /** Follows the visibility switch of OnePlus/OPPO Share. */
+    private static void receive(Context app, boolean on) {
+        android.content.SharedPreferences prefs = app.getSharedPreferences("share_bridge", 0);
+        if (on) {
+            if (!ReceiveService.manual(app)) {
+                prefs.edit().putBoolean("receive", true).apply();
+                ReceiveService.enable(app, ReceiveService.DEFAULT_WINDOW_MINUTES);
+                ReceiveService.poke(app);
+                AirdropTile.refresh(app);
+                Log.i(TAG, "share-bridge| receiving on");
+            }
+        } else if (prefs.getBoolean("receive", false)) {
+            prefs.edit().putBoolean("receive", false).apply();
+            ReceiveService.setManual(app, false);
+            ReceiveService.apply(app);
+            AirdropTile.refresh(app);
+            Log.i(TAG, "share-bridge| receiving off");
+        }
+    }
+
+    static void sendStarted(SendActivity from, String key) {
+        page = from;
+        txKey = key;
+        txLine = null;
+        txPermille = -1;
+        txState = RUNNING;
+    }
+
+    static void sendLine(String line) {
+        if (txState == RUNNING) {
+            txLine = line;
+        }
+    }
+
+    static void sendProgress(int permille) {
+        if (txState == RUNNING) {
+            txPermille = permille;
+        }
+    }
+
+    static void sendFinished(boolean ok, String line) {
+        if (txState != RUNNING) {
+            return;
+        }
+        txState = ok ? SENT : FAILED;
+        txLine = line;
+        txEnded = SystemClock.elapsedRealtime();
+    }
+
+    static void sendPageGone(SendActivity from) {
+        if (page == from) {
+            page = null;
+        }
+    }
+
+    private static boolean reply(Messenger to, Bundle data) {
+        if (txState != 0) {
+            data.putString("txKey", txKey);
+            data.putString("txLine", txLine);
+            data.putInt("txPermille", txPermille);
+            data.putInt("txState", txState);
+        }
+        Message message = Message.obtain(null, 1);
+        message.setData(data);
+        try {
+            to.send(message);
+            return true;
+        } catch (android.os.RemoteException gone) {
+            return false;
+        }
     }
 
     static void stopHost() {
@@ -183,13 +288,8 @@ public final class ShareBridgeReceiver extends BroadcastReceiver {
             data.putStringArrayList("labels", labels);
             data.putStringArrayList("kinds", kinds);
             data.putString("status", peers == null ? "Hotspot ausschalten, um AirDrop zu nutzen" : problem);
-            Message message = Message.obtain(null, 1);
-            message.setData(data);
-            try {
-                if (client != null) {
-                    client.send(message);
-                }
-            } catch (android.os.RemoteException gone) {
+            lastList = data;
+            if (client != null && !reply(client, new Bundle(data))) {
                 stopHost();
             }
         }

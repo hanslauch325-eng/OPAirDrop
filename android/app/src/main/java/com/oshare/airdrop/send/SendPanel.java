@@ -401,6 +401,14 @@ public final class SendPanel {
      *
      * <p>Activity 自己用 {@code windowNoDisplay}，屏幕上一个像素都不画。
      */
+    private boolean hidden;
+
+    /** Attaches the panel without showing it: its views still run their timers. */
+    public void showHidden() {
+        hidden = true;
+        show();
+    }
+
     public void show() {
         dialog = new Dialog(context, R.style.SendPanelDialog);
         Window window = dialog.getWindow();
@@ -417,9 +425,20 @@ public final class SendPanel {
         // 顶部 40dp 空白区点击关闭由 scrim 的 OnClickListener 走滑出动画，不走 Dialog 瞬时 dismiss。
         dialog.setCanceledOnTouchOutside(false);
         dialog.setOnDismissListener(dismissed -> host.onPanelClosed());
+        if (hidden && window != null) {
+            WindowManager.LayoutParams attrs = window.getAttributes();
+            attrs.alpha = 0f;
+            window.setAttributes(attrs);
+            window.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
+            window.clearFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND);
+        }
         dialog.show();
 
         refreshTheme();
+        if (hidden) {
+            return;
+        }
         // 玻璃要等 attach 之后才装得上（模糊 Drawable 由 ViewRootImpl 创建）。
         sheet.post(installGlassTask);
     }
