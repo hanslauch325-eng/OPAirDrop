@@ -526,6 +526,16 @@ public final class SendActivity extends Activity implements Peers.Watcher, SendP
 
         Intent source = getIntent();
         hotspotBlocked = HotspotState.active(this);
+        headless = !hotspotBlocked && source != null && source.getBooleanExtra("oshare.headless", false);
+        if (headless) {
+            android.view.Window window = getWindow();
+            android.view.WindowManager.LayoutParams attrs = window.getAttributes();
+            attrs.alpha = 0f;
+            window.setAttributes(attrs);
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    | android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
+            overridePendingTransition(0, 0);
+        }
         if (hotspotBlocked) {
             // 存在硬冲突热点（如 5G/6G 热点）：先保持透明不弹发送面板，
             // 等用户在系统级弹窗点「开启」关闭热点后再弹出发送面板；点「取消」则直接退出。
@@ -555,8 +565,12 @@ public final class SendActivity extends Activity implements Peers.Watcher, SendP
         readTarget(source);
         panel = new SendPanel(this, this);
         panel.build();
-        panel.show();
-        panel.slideIn();
+        if (headless) {
+            panel.showHidden();
+        } else {
+            panel.show();
+            panel.slideIn();
+        }
 
         // 这一页在人眼前的这段时间里，流体云该有（判据见 {@link SendSession}）。
         SendSession.opened();
@@ -596,6 +610,12 @@ public final class SendActivity extends Activity implements Peers.Watcher, SendP
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (headless) {
+            // This page is invisible: a new share needs a fresh one.
+            finish();
+            startActivity(intent);
+            return;
+        }
         if (!shared(intent)) {
             return;
         }
@@ -706,6 +726,10 @@ public final class SendActivity extends Activity implements Peers.Watcher, SendP
         // 评审 P1-14：销毁时把静态侧的回调摘干净（有传输在跑的那一段由 settle() 收尾时
         // 自己清，见上面那条 if）。detach 里刻意不动 replay——卡片上的【重试】要靠它。
         SendHost.detach(this);
+        if (phase == SendPhase.IDLE) {
+            shareDone(false, "Abgebrochen");
+        }
+        ShareBridgeReceiver.sendPageGone(this);
         if (panel != null) {
             panel.destroyNow();
             panel = null;
@@ -1646,9 +1670,53 @@ public final class SendActivity extends Activity implements Peers.Watcher, SendP
         sendToTarget();
     }
 
+    /** Started by Share: nothing is drawn, Share shows the progress. */
+    private boolean headless;
+    private boolean fromShare;
+    private final android.os.Handler shareHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable shareGiveUp = new Runnable() {
+        @Override
+        public void run() {
+            if (phase != SendPhase.IDLE || intakePending) {
+                shareHandler.postDelayed(this, 5_000L);
+            } else if (targetKey != null) {
+                targetKey = null;
+                shareDone(false, "Gerät nicht gefunden");
+            }
+        }
+    };
+
     private void readTarget(Intent source) {
         targetKey = source == null ? null : source.getStringExtra(ShareBridgeReceiver.EXTRA_TARGET_KEY);
         targetLabel = source == null ? null : source.getStringExtra(ShareBridgeReceiver.EXTRA_TARGET_LABEL);
+        if (targetKey != null) {
+            fromShare = true;
+            ShareBridgeReceiver.sendStarted(this, targetKey);
+            shareHandler.removeCallbacks(shareGiveUp);
+            shareHandler.postDelayed(shareGiveUp, 30_000L);
+        }
+    }
+
+    private void shareDone(boolean ok, String line) {
+        if (!fromShare) {
+            return;
+        }
+        fromShare = false;
+        shareHandler.removeCallbacks(shareGiveUp);
+        ShareBridgeReceiver.sendFinished(ok, line);
+        if (headless) {
+            shareHandler.postDelayed(this::finish, 1_500L);
+        }
+    }
+
+    void cancelFromShare() {
+        if (phase != SendPhase.IDLE) {
+            cancelSend();
+        } else {
+            targetKey = null;
+            queuedPeer = null;
+            shareDone(false, "Abgebrochen");
+        }
     }
 
     private void sendToTarget() {
@@ -2163,6 +2231,7 @@ public final class SendActivity extends Activity implements Peers.Watcher, SendP
         }
         if (files.isEmpty()) {
             status(peer, L10n.tr("没有可发送的内容", "沒有可傳送的內容", "Nothing to send", "送信できる内容がありません", "전송할 내용이 없습니다"));
+            shareDone(false, "Keine Datei gelesen");
             return;
         }
         // 先起名字，再置 {@link #sending}：反过来的话，中间那一瞬 sending 已经是 true 而键
@@ -2214,6 +2283,7 @@ public final class SendActivity extends Activity implements Peers.Watcher, SendP
             SendSession.ended();
             String unreadableMsg = L10n.tr("文件无法读取", "無法讀取檔案", "Cannot read file", "ファイルを読み込めません", "파일을 읽을 수 없습니다");
             status(peer, unreadableMsg);
+            shareDone(false, unreadableMsg);
             SendHost.finished(sendSession, label(peer), SendHost.FAILED, unreadableMsg, false);
             return;
         }
@@ -2256,6 +2326,7 @@ public final class SendActivity extends Activity implements Peers.Watcher, SendP
                     grid.removeProgress(peer.name);
                     redrawProgress(peer.name);
                     status(peer, L10n.fmt("已发送 · %s", "已傳送 · %s", "Sent · %s", "送信完了 · %s", "전송 완료 · %s", size(moved)));
+                    shareDone(true, "Gesendet");
                     // 终态。卡片只在 SUCCESS 上放成功的动画，所以这个码不能换成别的。
                     SendHost.finished(sendSession, label(peer), SendHost.SUCCESS,
                             L10n.fmt("%d 个文件 · %s", "%d 個檔案 · %s", "%d file(s) · %s", "%d 件のファイル · %s", "%d개 파일 · %s", fileTotal, size(moved)), false);
@@ -2321,6 +2392,7 @@ public final class SendActivity extends Activity implements Peers.Watcher, SendP
                     grid.removeProgress(peer.name);
                     redrawProgress(peer.name);
                     status(peer, message, refused);
+                    shareDone(false, message);
                     // 2026-11-29 用户规格：失败卡只写一句原因，不再写「该去哪改设置」。
                     //
                     // 原来这里拼的是一整段指导（「保持亮屏、别切走隔空投送，再点一次设备
@@ -2466,6 +2538,9 @@ public final class SendActivity extends Activity implements Peers.Watcher, SendP
                                     grid.progress(peer.name,
                                             allWhole == 0 ? 0f : Math.min(1f, (float) allDone / allWhole));
                                     redrawProgress(peer.name);
+                                    if (fromShare && allWhole != 0) {
+                                        ShareBridgeReceiver.sendProgress((int) (allDone * 1000 / allWhole));
+                                    }
                                     long pctVal = allWhole == 0 ? 0 : allDone * 100 / allWhole;
                                     String count = L10n.fmt("发送中 %d%%", "傳送中 %d%%", "Sending %d%%", "送信中 %d%%", "전송 중 %d%%", pctVal);
                                     // 2026-11-27：列表文字原来每帧都更新、卡片却按节拍更新，
@@ -2762,6 +2837,9 @@ public final class SendActivity extends Activity implements Peers.Watcher, SendP
      */
     private void status(Peers.Peer peer, String line, boolean alarm) {
         grid.status(peer.name, line, alarm);
+        if (fromShare) {
+            ShareBridgeReceiver.sendLine(line);
+        }
     }
 
     /**

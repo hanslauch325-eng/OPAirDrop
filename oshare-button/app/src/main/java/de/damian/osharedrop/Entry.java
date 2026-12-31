@@ -1,71 +1,213 @@
 package de.damian.osharedrop;
 
 import android.app.Activity;
+import android.app.Application;
 import android.app.BroadcastOptions;
 import android.app.Dialog;
+import android.app.Instrumentation;
 import android.content.ClipData;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.Intent;
+import android.database.ContentObserver;
+import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.drawable.GradientDrawable;
+import android.graphics.ColorFilter;
+import android.graphics.Paint;
+import android.graphics.PixelFormat;
+import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Messenger;
-import android.text.TextUtils;
+import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.Log;
-import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
-import android.widget.FrameLayout;
-import android.widget.HorizontalScrollView;
-import android.widget.LinearLayout;
+import android.widget.ImageView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.WeakHashMap;
 
 import io.github.libxposed.api.XposedModule;
 import io.github.libxposed.api.XposedModuleInterface;
 
-/** Shows nearby AirDrop devices inside OnePlus/OPPO Share and hands the files to OPAirDrop. */
+/**
+ * Puts nearby AirDrop devices into the device list of OnePlus/OPPO Share, sends to them from there
+ * and lets the Share visibility switch turn AirDrop receiving on and off.
+ */
 public final class Entry extends XposedModule {
     private static final String TAG = "OShareDrop";
     // OnePlus devices and OPPO devices ship the same app under different package names.
     private static final String ONEPLUS = "com.oneplus.oshare";
     private static final String OPPO = "com.coloros.oshare";
     private static final String TARGET = "com.oshare.airdrop";
-    private static final String PANEL_TAG = "de.damian.osharedrop.panel";
+    private static final String ADAPTER = "com.oplus.oshare.ui.DeviceAdapter";
+    private static final String SWITCH = "oshare_state";
+    private static final int EVERYONE = 1;
+    private static final int RUNNING = 1;
+    private static final int SENT = 2;
+    private static final int FAILED = 3;
 
     private boolean installed;
+    private Session session;
+
+    // Parts of Share's device list, found by signature because the names are obfuscated.
+    private Method setItems;
+    private Field itemsField;
+    private Class<?> itemClass;
+    /** Our list entries, mapped to the AirDrop key each one stands for. */
+    private final Map<Object, String> ours = new IdentityHashMap<>();
+    /** What Share itself last put into each adapter. */
+    private final Map<Object, ArrayList<Object>> originals = new WeakHashMap<>();
+    /** Row views currently showing one of our entries. */
+    private final Map<Object, String> bound = new WeakHashMap<>();
 
     @Override
     public void onPackageReady(XposedModuleInterface.PackageReadyParam param) {
         String packageName = param.getPackageName();
         if (installed || !(ONEPLUS.equals(packageName) || OPPO.equals(packageName))) return;
+        installed = true;
         try {
+            hook(Instrumentation.class.getDeclaredMethod("callApplicationOnCreate", Application.class))
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        try {
+                            watchSwitch((Application) chain.getArg(0));
+                        } catch (Throwable t) {
+                            log(Log.ERROR, TAG, "switch not watched", t);
+                        }
+                        return result;
+                    });
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "switch hook failed", t);
+        }
+        try {
+            hookList(param.getClassLoader());
             hook(Dialog.class.getDeclaredMethod("show")).intercept(chain -> {
                 Object result = chain.proceed();
                 try {
-                    decorate((Dialog) chain.getThisObject());
+                    attach((Dialog) chain.getThisObject());
                 } catch (Throwable t) {
-                    log(Log.ERROR, TAG, "panel not added", t);
+                    log(Log.ERROR, TAG, "session not started", t);
                 }
                 return result;
             });
-            installed = true;
-            log(Log.INFO, TAG, "hook installed");
+            log(Log.INFO, TAG, "hooks installed");
         } catch (Throwable t) {
-            log(Log.ERROR, TAG, "hook failed", t);
+            log(Log.ERROR, TAG, "list hook failed", t);
         }
     }
 
-    private void decorate(Dialog dialog) {
+    // ---------------------------------------------------------------- visibility switch
+
+    private void watchSwitch(Application app) {
+        ContentResolver resolver = app.getContentResolver();
+        ContentObserver observer = new ContentObserver(new Handler(Looper.getMainLooper())) {
+            private int last = -1;
+
+            @Override
+            public void onChange(boolean selfChange) {
+                int value = Settings.System.getInt(resolver, SWITCH, 0);
+                if (value == last) return;
+                last = value;
+                Intent intent = bridge("receive");
+                intent.putExtra("on", value == EVERYONE);
+                send(app, intent);
+                log(Log.INFO, TAG, "share visibility " + value);
+            }
+        };
+        resolver.registerContentObserver(Settings.System.getUriFor(SWITCH), false, observer);
+        observer.onChange(false);
+    }
+
+    // ---------------------------------------------------------------- device list
+
+    private void hookList(ClassLoader loader) throws Exception {
+        Class<?> adapter = Class.forName(ADAPTER, false, loader);
+        Class<?> holder = Class.forName(ADAPTER + "$b", false, loader);
+        Method bind = null;
+        for (Method method : adapter.getDeclaredMethods()) {
+            Class<?>[] types = method.getParameterTypes();
+            if (method.getReturnType() != void.class || Modifier.isStatic(method.getModifiers())) continue;
+            if (types.length == 1 && types[0] == ArrayList.class) setItems = method;
+            if (types.length == 2 && types[0] == holder && types[1] == int.class) bind = method;
+            if (types.length == 3 && types[1] == holder && types[2] == int.class) itemClass = types[0];
+        }
+        for (Field field : adapter.getDeclaredFields()) {
+            if (field.getType() == ArrayList.class) itemsField = field;
+        }
+        if (setItems == null || bind == null || itemClass == null || itemsField == null) {
+            throw new IllegalStateException("unknown Share version: list not recognised");
+        }
+        setItems.setAccessible(true);
+        itemsField.setAccessible(true);
+
+        hook(setItems).intercept(chain -> {
+            Object target = chain.getThisObject();
+            ArrayList<Object> list = new ArrayList<>((ArrayList<?>) chain.getArg(0));
+            list.removeIf(ours::containsKey);
+            originals.put(target, list);
+            Session now = session;
+            if (now != null && now.target == target && !now.entries.isEmpty()) {
+                list = new ArrayList<>(list);
+                list.addAll(now.entries.values());
+            }
+            return chain.proceed(new Object[] {list});
+        });
+        hook(bind).intercept(chain -> {
+            Object row = chain.getArg(0);
+            int position = (Integer) chain.getArg(1);
+            List<?> list = (List<?>) itemsField.get(chain.getThisObject());
+            String key = position >= 0 && position < list.size() ? ours.get(list.get(position)) : null;
+            Session now = session;
+            if (key == null || now == null) {
+                bound.remove(row);
+                return chain.proceed();
+            }
+            bound.put(row, key);
+            try {
+                now.render(row, key);
+            } catch (Throwable t) {
+                log(Log.ERROR, TAG, "row not drawn", t);
+            }
+            return null;
+        });
+    }
+
+    private Object newEntry(String key, String label) throws Exception {
+        Object item = itemClass.getConstructor().newInstance();
+        itemClass.getMethod("w", String.class).invoke(item, "airdrop:" + key);
+        itemClass.getMethod("F", String.class).invoke(item, label);
+        Method setState = itemClass.getMethod("I", Object.class);
+        ClassLoader loader = itemClass.getClassLoader();
+        try {
+            setState.invoke(item, idle(loader, "com.oplus.oshare.OplusOshareState"));
+        } catch (java.lang.reflect.InvocationTargetException otherFlavour) {
+            setState.invoke(item, idle(loader, "com.color.oshare.ColorOshareState"));
+        }
+        return item;
+    }
+
+    private static Object idle(ClassLoader loader, String name) throws Exception {
+        return Class.forName(name, false, loader).getField("IDLE").get(null);
+    }
+
+    private void attach(Dialog dialog) {
         Activity activity = activityOf(dialog.getContext());
         if (activity == null) activity = dialog.getOwnerActivity();
         if (activity == null) return;
@@ -73,63 +215,58 @@ public final class Entry extends XposedModule {
         if (!name.equals("com.oplus.oshare.ui.ShareActivity")
                 && !name.equals("com.oplus.oshare.ui.IOSShareActivity")) return;
         Window window = dialog.getWindow();
-        if (window == null || window.getDecorView().findViewWithTag(PANEL_TAG) != null) return;
+        if (window == null || window.getDecorView().findViewWithTag(TAG) != null) return;
 
-        DevicePanel panel = new DevicePanel(activity);
-        panel.setTag(PANEL_TAG);
-        float dp = activity.getResources().getDisplayMetrics().density;
-        FrameLayout.LayoutParams layout = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP);
-        layout.topMargin = (int) (48 * dp);
-        layout.setMarginStart((int) (16 * dp));
-        layout.setMarginEnd((int) (16 * dp));
-        dialog.addContentView(panel, layout);
-        log(Log.INFO, TAG, "device panel added to " + name);
+        Session next = new Session(activity, window.getDecorView());
+        next.setTag(TAG);
+        session = next;
+        dialog.addContentView(next, new ViewGroup.LayoutParams(1, 1));
+        log(Log.INFO, TAG, "session started in " + name);
     }
 
-    /** The "AirDrop" card: asks OPAirDrop for nearby devices while it is on screen. */
-    private final class DevicePanel extends LinearLayout {
+    /** Lives invisibly in Share's dialog: asks OPAirDrop for devices and keeps the list current. */
+    private final class Session extends View {
         private final Activity host;
-        private final float dp;
+        private final View root;
         private final Handler main = new Handler(Looper.getMainLooper());
-        private final TextView status;
-        private final LinearLayout row;
-        private String shown = "";
+        final LinkedHashMap<String, Object> entries = new LinkedHashMap<>();
+        private final Map<String, String> labels = new LinkedHashMap<>();
+        private final Map<String, String> kinds = new LinkedHashMap<>();
+        Object target;
+        private String txKey;
+        private String txLine;
+        private int txPermille;
+        private int txState;
+        private long txStarted;
 
         private final Messenger inbox = new Messenger(new Handler(Looper.getMainLooper(), message -> {
-            show(message.getData());
+            try {
+                update(message.getData());
+            } catch (Throwable t) {
+                log(Log.ERROR, TAG, "update failed", t);
+            }
             return true;
         }));
 
         private final Runnable heartbeat = new Runnable() {
             @Override
             public void run() {
-                if (!host.isFinishing() && getWindowVisibility() == View.VISIBLE) ping();
-                main.postDelayed(this, 4000);
+                if (!host.isFinishing() && getWindowVisibility() == View.VISIBLE) {
+                    command("ping");
+                    try {
+                        place();
+                    } catch (Throwable t) {
+                        log(Log.ERROR, TAG, "list not updated", t);
+                    }
+                }
+                main.postDelayed(this, txState == RUNNING ? 700 : 2500);
             }
         };
 
-        DevicePanel(Activity host) {
+        Session(Activity host, View root) {
             super(host);
             this.host = host;
-            dp = host.getResources().getDisplayMetrics().density;
-            setOrientation(VERTICAL);
-            setPadding(px(16), px(12), px(16), px(12));
-            GradientDrawable card = new GradientDrawable();
-            card.setColor(Color.argb(235, 28, 28, 30));
-            card.setCornerRadius(24 * dp);
-            setBackground(card);
-            setElevation(12 * dp);
-            setClickable(true);
-
-            TextView title = text("AirDrop", 18, Color.WHITE);
-            addView(title);
-            status = text("Suche iPhones…", 13, Color.LTGRAY);
-            addView(status);
-            HorizontalScrollView scroll = new HorizontalScrollView(host);
-            row = new LinearLayout(host);
-            scroll.addView(row);
-            addView(scroll);
+            this.root = root;
         }
 
         @Override
@@ -141,79 +278,258 @@ public final class Entry extends XposedModule {
         @Override
         protected void onDetachedFromWindow() {
             main.removeCallbacks(heartbeat);
-            command(host, "stop", null);
+            command("stop");
+            if (session == this) {
+                session = null;
+                bound.clear();
+                ours.clear();
+            }
             super.onDetachedFromWindow();
         }
 
-        private void ping() {
-            command(host, "ping", inbox);
-        }
-
-        private void show(Bundle data) {
-            ArrayList<String> keys = data.getStringArrayList("keys");
-            ArrayList<String> labels = data.getStringArrayList("labels");
-            ArrayList<String> kinds = data.getStringArrayList("kinds");
-            if (keys == null || labels == null || kinds == null) return;
-            String problem = data.getString("status");
-            status.setText(!keys.isEmpty() ? "Antippen zum Senden"
-                    : problem != null ? problem : "Suche iPhones…");
-            String now = keys.toString() + labels;
-            if (now.equals(shown)) return;
-            shown = now;
-            row.removeAllViews();
-            for (int i = 0; i < keys.size(); i++) row.addView(device(keys.get(i), labels.get(i), kinds.get(i)));
-        }
-
-        private View device(String key, String label, String kind) {
-            LinearLayout cell = new LinearLayout(host);
-            cell.setOrientation(VERTICAL);
-            cell.setGravity(Gravity.CENTER_HORIZONTAL);
-            cell.setPadding(px(6), px(8), px(6), px(2));
-            TextView icon = text(kind.startsWith("Mac") ? "Mac" : kind.startsWith("iPad") ? "iPad" : "\uD83D\uDCF1",
-                    kind.startsWith("Mac") || kind.startsWith("iPad") ? 14 : 24, Color.WHITE);
-            icon.setGravity(Gravity.CENTER);
-            GradientDrawable circle = new GradientDrawable();
-            circle.setShape(GradientDrawable.OVAL);
-            circle.setColor(Color.rgb(10, 132, 255));
-            icon.setBackground(circle);
-            cell.addView(icon, new LayoutParams(px(52), px(52)));
-            TextView name = text(label, 12, Color.WHITE);
-            name.setGravity(Gravity.CENTER);
-            name.setMaxLines(2);
-            name.setEllipsize(TextUtils.TruncateAt.END);
-            cell.addView(name, new LayoutParams(px(76), ViewGroup.LayoutParams.WRAP_CONTENT));
-            cell.setOnClickListener(v -> {
-                main.removeCallbacks(heartbeat);
-                command(host, "stop", null);
-                forward(host, key, label);
-            });
-            return cell;
-        }
-
-        private TextView text(String value, int sp, int color) {
-            TextView view = new TextView(host);
-            view.setText(value);
-            view.setTextSize(sp);
-            view.setTextColor(color);
-            return view;
-        }
-
-        private int px(int value) {
-            return (int) (value * dp);
-        }
-    }
-
-    private void command(Context context, String command, Messenger inbox) {
-        try {
-            Intent intent = new Intent();
-            intent.setClassName(TARGET, TARGET + ".ShareBridgeReceiver");
-            intent.addFlags(Intent.FLAG_RECEIVER_FOREGROUND | Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
-            intent.putExtra("cmd", command);
-            if (inbox != null) {
+        private void command(String command) {
+            Intent intent = bridge(command);
+            if (command.equals("ping")) {
                 Bundle extras = new Bundle();
                 extras.putBinder("client", inbox.getBinder());
                 intent.putExtras(extras);
             }
+            Entry.this.send(host, intent);
+        }
+
+        private void update(Bundle data) throws Exception {
+            ArrayList<String> keys = data.getStringArrayList("keys");
+            ArrayList<String> names = data.getStringArrayList("labels");
+            ArrayList<String> types = data.getStringArrayList("kinds");
+            if (keys != null && names != null && types != null) {
+                LinkedHashMap<String, Object> next = new LinkedHashMap<>();
+                for (int i = 0; i < keys.size(); i++) {
+                    String key = keys.get(i);
+                    Object item = entries.get(key);
+                    if (item == null || !names.get(i).equals(labels.get(key))) {
+                        item = newEntry(key, names.get(i));
+                        ours.put(item, key);
+                    }
+                    labels.put(key, names.get(i));
+                    kinds.put(key, types.get(i));
+                    next.put(key, item);
+                }
+                // The device being sent to stays listed while the transfer runs.
+                if (txState != 0 && txKey != null && !next.containsKey(txKey) && entries.containsKey(txKey)) {
+                    next.put(txKey, entries.get(txKey));
+                }
+                boolean changed = !new ArrayList<>(next.values()).equals(new ArrayList<>(entries.values()));
+                entries.clear();
+                entries.putAll(next);
+                if (changed && target != null) apply(target);
+            }
+            int state = data.getInt("txState", 0);
+            if (state != 0) {
+                txState = state;
+                txKey = data.getString("txKey");
+                txLine = data.getString("txLine");
+                txPermille = data.getInt("txPermille", -1);
+            } else if (txState != 0 && SystemClock.elapsedRealtime() - txStarted > 10_000L) {
+                txState = 0;
+                txKey = null;
+            }
+            place();
+            for (Map.Entry<Object, String> row : new ArrayList<>(bound.entrySet())) {
+                render(row.getKey(), row.getValue());
+            }
+        }
+
+        /** Hands Share's own list back to the adapter; the hook appends our entries. */
+        private void apply(Object adapter) throws Exception {
+            ArrayList<Object> list = originals.get(adapter);
+            if (list == null) {
+                list = new ArrayList<>((List<?>) itemsField.get(adapter));
+                list.removeIf(ours::containsKey);
+            }
+            setItems.invoke(adapter, new ArrayList<>(list));
+        }
+
+        /** Picks the device row on screen (the last one, or any if none is shown) and fills it. */
+        private void place() throws Exception {
+            List<View> views = new ArrayList<>();
+            List<Object> adapters = new ArrayList<>();
+            find(root, views, adapters);
+            if (adapters.isEmpty()) return;
+            int chosen = -1;
+            int current = adapters.indexOf(target);
+            if (current >= 0 && views.get(current).isShown()) chosen = current;
+            for (int i = adapters.size() - 1; chosen < 0 && i >= 0; i--) {
+                if (views.get(i).isShown()) chosen = i;
+            }
+            if (chosen < 0) chosen = current >= 0 ? current : adapters.size() - 1;
+            Object next = adapters.get(chosen);
+            Object previous = target;
+            target = next;
+            if (previous != null && previous != next) apply(previous);
+            if (entries.isEmpty()) return;
+            List<?> shown = (List<?>) itemsField.get(next);
+            if (!shown.containsAll(entries.values())) apply(next);
+            View view = views.get(chosen);
+            while (view != null && view != root) {
+                if (view.getVisibility() != View.VISIBLE) view.setVisibility(View.VISIBLE);
+                view = view.getParent() instanceof View ? (View) view.getParent() : null;
+            }
+        }
+
+        private void find(View view, List<View> views, List<Object> adapters) throws Exception {
+            Object adapter = adapterOf(view);
+            if (adapter != null) {
+                views.add(view);
+                adapters.add(adapter);
+                return;
+            }
+            if (view instanceof ViewGroup) {
+                ViewGroup group = (ViewGroup) view;
+                for (int i = 0; i < group.getChildCount(); i++) find(group.getChildAt(i), views, adapters);
+            }
+        }
+
+        private Object adapterOf(View view) throws Exception {
+            if (!(view instanceof ViewGroup)) return null;
+            for (Class<?> type = view.getClass(); type != null && type != ViewGroup.class; type = type.getSuperclass()) {
+                for (Field field : type.getDeclaredFields()) {
+                    if (field.getType().isPrimitive() || !field.getType().isAssignableFrom(setItems.getDeclaringClass())
+                            || field.getType() == Object.class) continue;
+                    field.setAccessible(true);
+                    Object value = field.get(view);
+                    if (value != null && value.getClass() == setItems.getDeclaringClass()) return value;
+                }
+            }
+            return null;
+        }
+
+        /** Draws one of our entries with the views of a Share row. */
+        void render(Object row, String key) throws Exception {
+            String label = labels.get(key);
+            String kind = kinds.get(key);
+            boolean mine = txState != 0 && key.equals(txKey);
+            TextView name = part(row, "f", TextView.class);
+            if (name != null) {
+                name.setText(label);
+                name.setVisibility(View.VISIBLE);
+            }
+            TextView status = part(row, "j", TextView.class);
+            if (status != null) {
+                String line = !mine ? "AirDrop"
+                        : txState == SENT ? "Gesendet"
+                        : txLine != null ? txLine
+                        : "Verbinde\u2026";
+                status.setText(line);
+                status.setTextColor(mine && txState == FAILED ? Color.rgb(255, 69, 58) : Color.rgb(142, 142, 147));
+                status.setVisibility(View.VISIBLE);
+            }
+            View badge = part(row, "e", View.class);
+            if (badge != null) badge.setVisibility(View.INVISIBLE);
+            View animation = part(row, "b", View.class);
+            if (animation != null) animation.setVisibility(View.INVISIBLE);
+            View progress = part(row, "d", View.class);
+            if (progress != null) {
+                boolean running = mine && txState == RUNNING;
+                progress.setVisibility(running ? View.VISIBLE : View.GONE);
+                if (running) {
+                    progress.getClass().getMethod("setProgress", int.class)
+                            .invoke(progress, Math.max(0, txPermille) / 10);
+                }
+            }
+            ImageView background = part(row, "h", ImageView.class);
+            if (background != null) {
+                background.setImageDrawable(new Avatar(kind == null ? "iPhone" : kind));
+                background.setVisibility(View.VISIBLE);
+            }
+            ImageView icon = part(row, "i", ImageView.class);
+            if (icon != null) icon.setImageDrawable(null);
+            View click = part(row, "g", View.class);
+            if (click != null) click.setOnClickListener(v -> tap(key));
+        }
+
+        private <T> T part(Object row, String getter, Class<T> type) {
+            try {
+                Object value = row.getClass().getMethod(getter).invoke(row);
+                return type.isInstance(value) ? type.cast(value) : null;
+            } catch (Exception missing) {
+                return null;
+            }
+        }
+
+        private void tap(String key) {
+            if (txState == RUNNING) {
+                if (key.equals(txKey)) command("cancel");
+                else Toast.makeText(host, "AirDrop sendet noch", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if (!forward(host, key, labels.get(key))) return;
+            txKey = key;
+            txLine = null;
+            txPermille = 0;
+            txState = RUNNING;
+            txStarted = SystemClock.elapsedRealtime();
+            main.removeCallbacks(heartbeat);
+            main.postDelayed(heartbeat, 700);
+            try {
+                for (Map.Entry<Object, String> row : new ArrayList<>(bound.entrySet())) {
+                    render(row.getKey(), row.getValue());
+                }
+            } catch (Exception t) {
+                log(Log.ERROR, TAG, "row not drawn", t);
+            }
+        }
+    }
+
+    /** Round device picture in the style of Share's avatars. */
+    private static final class Avatar extends Drawable {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final String text;
+
+        Avatar(String kind) {
+            text = kind.startsWith("Mac") ? "Mac" : kind.startsWith("iPad") ? "iPad" : "iPhone";
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            float x = getBounds().exactCenterX();
+            float y = getBounds().exactCenterY();
+            float radius = Math.min(getBounds().width(), getBounds().height()) / 2f;
+            paint.setColor(Color.rgb(10, 132, 255));
+            canvas.drawCircle(x, y, radius, paint);
+            paint.setColor(Color.WHITE);
+            paint.setTextAlign(Paint.Align.CENTER);
+            paint.setTextSize(radius * 0.5f);
+            canvas.drawText(text, x, y - (paint.ascent() + paint.descent()) / 2, paint);
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            paint.setAlpha(alpha);
+        }
+
+        @Override
+        public void setColorFilter(ColorFilter filter) {
+            paint.setColorFilter(filter);
+        }
+
+        @Override
+        public int getOpacity() {
+            return PixelFormat.TRANSLUCENT;
+        }
+    }
+
+    // ---------------------------------------------------------------- bridge
+
+    private static Intent bridge(String command) {
+        Intent intent = new Intent();
+        intent.setClassName(TARGET, TARGET + ".ShareBridgeReceiver");
+        intent.addFlags(Intent.FLAG_RECEIVER_FOREGROUND | Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+        intent.putExtra("cmd", command);
+        return intent;
+    }
+
+    private void send(Context context, Intent intent) {
+        try {
             context.sendBroadcast(intent, null,
                     BroadcastOptions.makeBasic().setShareIdentityEnabled(true).toBundle());
         } catch (Throwable t) {
@@ -221,7 +537,7 @@ public final class Entry extends XposedModule {
         }
     }
 
-    private void forward(Activity activity, String targetKey, String targetLabel) {
+    private boolean forward(Activity activity, String targetKey, String targetLabel) {
         try {
             Intent source = activity.getIntent();
             ArrayList<Uri> uris = collect(source);
@@ -231,12 +547,14 @@ public final class Entry extends XposedModule {
                     + " extras=" + (extras == null ? "none" : extras.keySet()));
             if (uris.isEmpty() && text == null) {
                 Toast.makeText(activity, "AirDrop: keine Dateien gefunden", Toast.LENGTH_LONG).show();
-                return;
+                return false;
             }
             Intent send = new Intent(uris.size() > 1 ? Intent.ACTION_SEND_MULTIPLE : Intent.ACTION_SEND);
             send.setClassName(TARGET, TARGET + ".SendActivity");
             send.putExtra("oshare.target.key", targetKey);
             send.putExtra("oshare.target.label", targetLabel);
+            // OPAirDrop stays invisible; this screen shows the progress.
+            send.putExtra("oshare.headless", true);
             send.setType(source.getType() != null ? source.getType() : uris.isEmpty() ? "text/plain" : "*/*");
             if (text != null) send.putExtra(Intent.EXTRA_TEXT, text);
             if (!uris.isEmpty()) {
@@ -249,10 +567,11 @@ public final class Entry extends XposedModule {
             }
             send.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             activity.startActivity(send);
-            activity.finish();
+            return true;
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "handover failed", t);
             Toast.makeText(activity, "AirDrop: " + t.getClass().getSimpleName(), Toast.LENGTH_LONG).show();
+            return false;
         }
     }
 
